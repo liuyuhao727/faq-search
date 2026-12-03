@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>中文 FAQ 检索问答系统</title>
+    <link rel="stylesheet" th:href="@{/css/app.css}">
+</head>
+<body>
+
+<header class="topbar">
+    <div class="brand"><span class="brand-mark">检</span> FAQ 检索问答</div>
+    <nav class="nav">
+        <a href="/" class="active">检索</a>
+        <a href="/ask">答案生成</a>
+        <a href="/admin">知识库</a>
+        <a href="/eval">评测</a>
+    </nav>
+    <div class="topbar-meta">
+        <span><i class="dot"></i>索引已就绪</span>
+        <span th:text="${stats.total()} + ' 条 FAQ'"></span>
+        <span id="auth-slot"></span>
+        <a href="/swagger-ui.html" target="_blank" rel="noopener">接口文档</a>
+    </div>
+</header>
+
+<main>
+    <section class="hero">
+        <h1>中文 FAQ 语义检索</h1>
+        <p class="sub">HanLP 分词 + Lucene BM25 打分，与传统字符串匹配在同一条链路上做对照</p>
+
+        <form class="search-box" id="search-form" autocomplete="off">
+            <input id="q" name="q" type="text" placeholder="例如：一卡通丢了怎么办 / 图书馆几点闭馆" aria-label="输入问题">
+            <button type="submit" id="search-btn">检索</button>
+        </form>
+
+        <div class="controls">
+            <div class="segmented" id="strategy-group">
+                <label th:each="s : ${strategies}">
+                    <input type="radio" name="strategy" th:value="${s.code}"
+                           th:checked="${s.code == 'hanlp'}">
+                    <span th:text="${s.label}"></span>
+                </label>
+            </div>
+            <select class="plain" id="category">
+                <option value="">全部类别</option>
+                <option th:each="c : ${stats.categoryCounts().keySet()}" th:value="${c}" th:text="${c}"></option>
+            </select>
+        </div>
+
+        <div class="meta-bar" id="meta" hidden></div>
+        <div class="results" id="results">
+            <div class="empty">输入一个问题，系统会在知识库里找出最相近的 FAQ</div>
+        </div>
+
+        <div class="hot">
+            试试这些：
+            <button type="button" data-q="一卡通丢了怎么办">一卡通丢了怎么办</button>
+            <button type="button" data-q="宿舍怎么连wifi">宿舍怎么连wifi</button>
+            <button type="button" data-q="国奖需要什么条件">国奖需要什么条件</button>
+            <button type="button" data-q="网太卡了怎么办">网太卡了怎么办</button>
+            <button type="button" data-q="成绩算错了想申请查卷">成绩算错了想申请查卷</button>
+        </div>
+    </section>
+</main>
+
+<script>
+    const state = {strategy: 'hanlp', category: ''};
+    const $ = (sel) => document.querySelector(sel);
+
+    const STRATEGY_LABEL = {
+        hanlp: 'HanLP 分词 + BM25',
+        bigram: '字二元切分 + BM25',
+        hybrid: '词 + 字混合召回',
+        substring: '直接包含匹配'
+    };
+
+    function esc(text) {
+        const div = document.createElement('div');
+        div.textContent = text == null ? '' : text;
+        return div.innerHTML;
+    }
+
+    function chipClass(kind) {
+        return kind === 'term' ? 'tag term' : (kind === 'syn' ? 'tag syn' : 'tag');
+    }
+
+    function renderMeta(res) {
+        const meta = $('#meta');
+        const parts = [];
+
+        parts.push('<span class="tag">策略 <b>' + esc(STRATEGY_LABEL[res.strategy] || res.strategy) + '</b></span>');
+
+        if (res.tokens && res.tokens.length) {
+            parts.push('<span>分词：</span>');
+            res.tokens.forEach(function (t) {
+                parts.push('<span class="' + chipClass('term') + '">' + esc(t) + '</span>');
+            });
+        } else {
+            parts.push('<span class="tag">未切出有效词项</span>');
+        }
+
+        if (res.expandedTerms && res.expandedTerms.length) {
+            parts.push('<span>同义扩展：</span>');
+            res.expandedTerms.forEach(function (t) {
+                parts.push('<span class="' + chipClass('syn') + '">' + esc(t) + '</span>');
+            });
+        }
+
+        parts.push('<span class="tag">命中 ' + res.totalHits + ' 条 · ' + res.costMs + ' ms</span>');
+        meta.innerHTML = parts.join('');
+        meta.hidden = false;
+    }
+
+    function renderHits(res) {
+        const box = $('#results');
+        if (!res.hits || !res.hits.length) {
+            box.innerHTML = '<div class="empty">没有找到相关条目。<br>可以换个说法，或切换到其他策略看看差异。</div>';
+            return;
+        }
+        const top = res.hits[0].score || 1;
+        box.innerHTML = res.hits.map(function (hit, i) {
+            const width = Math.max(6, Math.round(hit.score / top * 100));
+            const terms = (hit.matchedTerms || []).slice(0, 6).map(function (t) {
+                return '<span class="tag term">' + esc(t) + '</span>';
+            }).join('');
+            return '' +
+                '<article class="card">' +
+                '  <div class="card-head">' +
+                '    <div class="rank ' + (i === 0 ? 'top1' : '') + '">' + (i + 1) + '</div>' +
+                '    <div style="flex:1">' +
+                '      <h3>' + hit.questionHtml + '</h3>' +
+                '      <p class="answer">' + hit.answerHtml + '</p>' +
+                '    </div>' +
+                '  </div>' +
+                '  <div class="card-foot">' +
+                '    <span class="tag cat">' + esc(hit.category) + '</span>' +
+                '    <span class="mono">#' + esc(hit.code) + '</span>' +
+                terms +
+                '    <span class="score">BM25 <span class="score-bar"><i style="width:' + width + '%"></i></span> ' + hit.score.toFixed(3) + '</span>' +
+                '  </div>' +
+                '</article>';
+        }).join('');
+    }
+
+    async function doSearch(q) {
+        if (!q || !q.trim()) {
+            return;
+        }
+        const btn = $('#search-btn');
+        btn.disabled = true;
+        $('#results').innerHTML = '<div class="loading"><span class="spinner"></span>检索中…</div>';
+        try {
+            const url = '/api/search?q=' + encodeURIComponent(q) +
+                '&strategy=' + encodeURIComponent(state.strategy) +
+                '&category=' + encodeURIComponent(state.category) + '&topK=8';
+            const resp = await fetch(url);
+            if (!resp.ok) {
+                throw new Error('HTTP ' + resp.status);
+            }
+            const res = await resp.json();
+            renderMeta(res);
+            renderHits(res);
+            const newUrl = location.pathname + '?q=' + encodeURIComponent(q) +
+                '&strategy=' + state.strategy + (state.category ? '&category=' + encodeURIComponent(state.category) : '');
+            history.replaceState(null, '', newUrl);
+        } catch (e) {
+            $('#results').innerHTML = '<div class="empty">检索失败：' + esc(e.message) + '</div>';
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    $('#search-form').addEventListener('submit', function (e) {
+        e.preventDefault();
+        doSearch($('#q').value);
+    });
+
+    $('#strategy-group').addEventListener('change', function (e) {
+        if (e.target.name === 'strategy') {
+            state.strategy = e.target.value;
+            if ($('#q').value.trim()) {
+                doSearch($('#q').value);
+            }
+        }
+    });
+
+    $('#category').addEventListener('change', function (e) {
+        state.category = e.target.value;
+        if ($('#q').value.trim()) {
+            doSearch($('#q').value);
+        }
+    });
+
+    document.querySelectorAll('.hot button').forEach(function (b) {
+        b.addEventListener('click', function () {
+            $('#q').value = b.dataset.q;
+            doSearch(b.dataset.q);
+        });
+    });
+
+    // 支持带参数打开页面，便于演示与截图
+    (function initFromUrl() {
+        const params = new URLSearchParams(location.search);
+        const q = params.get('q');
+        const strategy = params.get('strategy');
+        const category = params.get('category');
+        if (strategy) {
+            state.strategy = strategy;
+            const radio = document.querySelector('input[name=strategy][value="' + strategy + '"]');
+            if (radio) {
+                radio.checked = true;
+            }
+        }
+        if (category) {
+            state.category = category;
+            $('#category').value = category;
+        }
+        if (q) {
+            $('#q').value = q;
+            doSearch(q);
+        }
+    })();
+</script>
+<script src="/js/auth.js"></script>
+</body>
+</html>

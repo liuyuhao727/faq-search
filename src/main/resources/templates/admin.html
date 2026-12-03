@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="zh-CN" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>知识库管理 · FAQ 检索问答系统</title>
+    <link rel="stylesheet" th:href="@{/css/app.css}">
+</head>
+<body>
+
+<header class="topbar">
+    <div class="brand"><span class="brand-mark">检</span> FAQ 检索问答</div>
+    <nav class="nav">
+        <a href="/">检索</a>
+        <a href="/ask">答案生成</a>
+        <a href="/admin" class="active">知识库</a>
+        <a href="/eval">评测</a>
+    </nav>
+    <div class="topbar-meta">
+        <span id="auth-slot"></span>
+        <span th:text="${stats.total()} + ' 条 FAQ'"></span>
+        <a href="/swagger-ui.html" target="_blank" rel="noopener">接口文档</a>
+    </div>
+</header>
+
+<main>
+    <div class="page-head">
+        <div>
+            <h1>知识库管理</h1>
+            <p>增删改查后会自动重建内存索引，改完即可被检索到</p>
+        </div>
+    </div>
+
+    <div class="stat-grid">
+        <div class="stat"><b id="stat-total" th:text="${stats.total()}">0</b><span>FAQ 总数</span></div>
+        <div class="stat"><b id="stat-enabled" th:text="${stats.enabled()}">0</b><span>已启用</span></div>
+        <div class="stat"><b id="stat-index">-</b><span>索引状态</span></div>
+        <div class="stat"><b id="stat-log" th:text="${stats.searchLogCount()}">0</b><span>累计检索次数</span></div>
+        <div class="stat"><b id="stat-build" th:text="${stats.lastBuildAt()}" style="font-size:14px;padding-top:6px">-</b><span>索引构建时间</span></div>
+    </div>
+
+    <div class="panel">
+        <div class="toolbar">
+            <input type="search" id="kw" placeholder="按问题或答案搜索…">
+            <button class="btn primary" id="btn-add">新增 FAQ</button>
+            <button class="btn" id="btn-rebuild">重建索引</button>
+            <button class="btn danger" id="btn-reseed">恢复内置语料</button>
+        </div>
+        <div id="table-wrap">
+            <div class="loading"><span class="spinner"></span>加载中…</div>
+        </div>
+    </div>
+
+    <div class="section-title">类别分布 <small>点击可筛选</small></div>
+    <div class="panel">
+        <div class="meta-bar" id="cat-chips" style="margin:0"></div>
+    </div>
+</main>
+
+<div class="mask" id="mask">
+    <div class="modal">
+        <h2 id="modal-title">新增 FAQ</h2>
+        <form id="faq-form">
+            <input type="hidden" id="f-id">
+            <div class="field">
+                <label for="f-code">编号（留空自动生成）</label>
+                <input id="f-code" maxlength="32" placeholder="如 JW009">
+            </div>
+            <div class="field">
+                <label for="f-category">类别</label>
+                <input id="f-category" list="cat-list" maxlength="64" placeholder="如 教务选课">
+                <datalist id="cat-list">
+                    <option th:each="c : ${categories}" th:value="${c}"></option>
+                </datalist>
+            </div>
+            <div class="field">
+                <label for="f-question">问题</label>
+                <input id="f-question" maxlength="500" required placeholder="用户会怎么问">
+            </div>
+            <div class="field">
+                <label for="f-answer">答案</label>
+                <textarea id="f-answer" rows="5" maxlength="3000" required placeholder="给用户的完整回答"></textarea>
+            </div>
+            <div class="field">
+                <label><input type="checkbox" id="f-enabled" checked style="width:auto;margin-right:6px">启用该条目</label>
+            </div>
+            <div class="modal-foot">
+                <button type="button" class="btn" id="btn-cancel">取消</button>
+                <button type="submit" class="btn primary">保存</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+    const $ = (sel) => document.querySelector(sel);
+    let rows = [];
+    let activeCategory = '';
+
+    function esc(text) {
+        const div = document.createElement('div');
+        div.textContent = text == null ? '' : text;
+        return div.innerHTML;
+    }
+
+    let toastTimer = null;
+
+    function toast(msg, isError) {
+        const el = $('#toast');
+        el.textContent = msg;
+        el.style.background = isError ? '#b42318' : '#14181f';
+        el.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+    }
+
+    async function api(url, options) {
+        const resp = await fetch(url, options);
+        // 会话过期或未登录：直接引导去登录页，登录后回到当前页
+        if (resp.status === 401) {
+            location.href = '/login?redirect=' + encodeURIComponent(location.pathname + location.search);
+            throw new Error('需要登录');
+        }
+        const text = await resp.text();
+        const data = text ? JSON.parse(text) : {};
+        if (!resp.ok) {
+            throw new Error(data.message || ('HTTP ' + resp.status));
+        }
+        return data;
+    }
+
+    // 退出逻辑由 /js/auth.js 统一处理（顶栏 auth-slot）
+    function renderTable() {
+        const data = rows.filter(r => !activeCategory || r.category === activeCategory);
+        if (!data.length) {
+            $('#table-wrap').innerHTML = '<div class="empty">没有条目</div>';
+            return;
+        }
+        const html = data.map(function (r) {
+            return '<tr>' +
+                '<td class="mono">' + esc(r.code) + '</td>' +
+                '<td><span class="pill">' + esc(r.category || '未分类') + '</span></td>' +
+                '<td style="max-width:320px">' + esc(r.question) + '</td>' +
+                '<td style="max-width:420px;color:#7a8494">' + esc((r.answer || '').slice(0, 60)) + (r.answer && r.answer.length > 60 ? '…' : '') + '</td>' +
+                '<td>' + (r.enabled ? '<span class="pill on">启用</span>' : '<span class="pill off">停用</span>') + '</td>' +
+                '<td style="white-space:nowrap">' +
+                '  <button class="btn" data-act="edit" data-id="' + r.id + '">编辑</button> ' +
+                '  <button class="btn danger" data-act="del" data-id="' + r.id + '">删除</button>' +
+                '</td>' +
+                '</tr>';
+        }).join('');
+        $('#table-wrap').innerHTML =
+            '<table class="data"><thead><tr>' +
+            '<th style="width:80px">编号</th><th style="width:110px">类别</th><th>问题</th><th>答案摘要</th>' +
+            '<th style="width:70px">状态</th><th style="width:150px">操作</th>' +
+            '</tr></thead><tbody>' + html + '</tbody></table>';
+    }
+
+    function renderChips(stats) {
+        if (!stats || !stats.categoryCounts) {
+            return;
+        }
+        const entries = Object.entries(stats.categoryCounts);
+        const chips = ['<button class="btn" data-cat="">全部 ' + rows.length + '</button>'];
+        entries.forEach(function ([cat, n]) {
+            chips.push('<button class="btn" data-cat="' + esc(cat) + '">' + esc(cat) + ' ' + n + '</button>');
+        });
+        $('#cat-chips').innerHTML = chips.join(' ');
+        $('#cat-chips').querySelectorAll('button').forEach(function (b) {
+            b.addEventListener('click', function () {
+                activeCategory = b.dataset.cat;
+                renderTable();
+            });
+        });
+    }
+
+    async function loadStats() {
+        try {
+            const stats = await api('/api/stats');
+            $('#stat-total').textContent = stats.total;
+            $('#stat-enabled').textContent = stats.enabled;
+            $('#stat-log').textContent = stats.searchLogCount;
+            $('#stat-build').textContent = stats.lastBuildAt;
+            $('#stat-index').textContent = stats.indexReady ? '已就绪' : '未构建';
+            renderChips(stats);
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
+    async function loadList() {
+        const kw = $('#kw').value.trim();
+        rows = await api('/api/faqs' + (kw ? '?keyword=' + encodeURIComponent(kw) : ''));
+        renderTable();
+    }
+
+    function openModal(faq) {
+        $('#modal-title').textContent = faq ? '编辑 FAQ' : '新增 FAQ';
+        $('#f-id').value = faq ? faq.id : '';
+        $('#f-code').value = faq ? faq.code : '';
+        $('#f-category').value = faq ? (faq.category || '') : '';
+        $('#f-question').value = faq ? faq.question : '';
+        $('#f-answer').value = faq ? faq.answer : '';
+        $('#f-enabled').checked = faq ? faq.enabled : true;
+        $('#mask').classList.add('show');
+        setTimeout(() => $('#f-question').focus(), 50);
+    }
+
+    function closeModal() {
+        $('#mask').classList.remove('show');
+    }
+
+    $('#btn-add').addEventListener('click', () => openModal(null));
+    $('#btn-cancel').addEventListener('click', closeModal);
+    $('#mask').addEventListener('click', function (e) {
+        if (e.target === $('#mask')) {
+            closeModal();
+        }
+    });
+
+    $('#faq-form').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        const id = $('#f-id').value;
+        const payload = {
+            code: $('#f-code').value.trim() || null,
+            category: $('#f-category').value.trim(),
+            question: $('#f-question').value.trim(),
+            answer: $('#f-answer').value.trim(),
+            enabled: $('#f-enabled').checked
+        };
+        try {
+            await api(id ? '/api/faqs/' + id : '/api/faqs', {
+                method: id ? 'PUT' : 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(payload)
+            });
+            closeModal();
+            toast(id ? '已保存并重建索引' : '已新增并重建索引');
+            await loadList();
+            await loadStats();
+        } catch (err) {
+            toast(err.message, true);
+        }
+    });
+
+    $('#table-wrap').addEventListener('click', async function (e) {
+        const btn = e.target.closest('button[data-act]');
+        if (!btn) {
+            return;
+        }
+        const id = btn.dataset.id;
+        const faq = rows.find(r => String(r.id) === String(id));
+        if (btn.dataset.act === 'edit') {
+            openModal(faq);
+            return;
+        }
+        if (!confirm('确定删除「' + (faq ? faq.question : id) + '」？')) {
+            return;
+        }
+        try {
+            await api('/api/faqs/' + id, {method: 'DELETE'});
+            toast('已删除');
+            await loadList();
+            await loadStats();
+        } catch (err) {
+            toast(err.message, true);
+        }
+    });
+
+    $('#btn-rebuild').addEventListener('click', async function () {
+        try {
+            const r = await api('/api/index/rebuild', {method: 'POST'});
+            toast('索引已重建，文档数 ' + r.documents);
+            await loadStats();
+        } catch (err) {
+            toast(err.message, true);
+        }
+    });
+
+    $('#btn-reseed').addEventListener('click', async function () {
+        if (!confirm('这会清空当前知识库并重新导入内置语料，确定继续？')) {
+            return;
+        }
+        try {
+            const r = await api('/api/admin/reseed', {method: 'POST'});
+            toast('已导入 ' + r.imported + ' 条内置语料');
+            await loadList();
+            await loadStats();
+        } catch (err) {
+            toast(err.message, true);
+        }
+    });
+
+    let kwTimer = null;
+    $('#kw').addEventListener('input', function () {
+        clearTimeout(kwTimer);
+        kwTimer = setTimeout(loadList, 260);
+    });
+
+    loadList().catch(e => {
+        $('#table-wrap').innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
+    });
+    loadStats();
+</script>
+<script src="/js/auth.js"></script>
+</body>
+</html>

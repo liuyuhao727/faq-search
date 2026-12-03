@@ -1,0 +1,56 @@
+server:
+  port: 8080
+  servlet:
+    encoding:
+      charset: UTF-8
+      force: true
+
+spring:
+  application:
+    name: faq-search
+  datasource:
+    # 默认用 H2 文件库，开箱即跑，不需要装数据库
+    url: jdbc:h2:file:./data/faqdb;MODE=MySQL;DB_CLOSE_DELAY=-1;AUTO_SERVER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: false
+  thymeleaf:
+    cache: false
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+  jackson:
+    default-property-inclusion: non_null
+
+faq:
+  # BM25 打分参数，可在报告里做敏感性分析
+  bm25:
+    k1: 1.2
+    b: 0.75
+  # 同义词扩展（只作用于 HanLP 策略的查询侧）
+  synonym-enabled: true
+  # 首次启动导入内置语料
+  init-data: true
+  # 管理端登录：只保护 /admin 与写接口，检索/问答/评测无需登录
+  # 设为 enabled=false 可关闭校验（对比演示用）
+  auth:
+    enabled: true
+    username: admin
+    password: "123456"
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  level:
+    root: INFO
+    com.nlp.faq: INFO

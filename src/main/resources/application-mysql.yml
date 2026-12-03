@@ -1,0 +1,15 @@
+# 切换到 MySQL：mvn spring-boot:run -Dspring-boot.run.profiles=mysql
+# 先手动建库：CREATE DATABASE faq_search DEFAULT CHARACTER SET utf8mb4;
+spring:
+  config:
+    activate:
+      on-profile: mysql
+  datasource:
+    url: jdbc:mysql://localhost:3306/faq_search?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: root
+    password: root
+  jpa:
+    hibernate:
+      ddl-auto: update
+    database-platform: org.hibernate.dialect.MySQLDialect

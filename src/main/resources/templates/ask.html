@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-CN" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>答案生成 · 中文 FAQ 检索问答系统</title>
+    <link rel="stylesheet" th:href="@{/css/app.css}">
+</head>
+<body>
+
+<header class="topbar">
+    <div class="brand"><span class="brand-mark">生</span> FAQ 答案生成</div>
+    <nav class="nav">
+        <a href="/">检索</a>
+        <a href="/ask" class="active">答案生成</a>
+        <a href="/admin">知识库</a>
+        <a href="/eval">评测</a>
+    </nav>
+    <div class="topbar-meta">
+        <span><i class="dot"></i>本地生成 · 无需联网</span>
+        <span th:text="${stats.total()} + ' 条 FAQ'"></span>
+        <span id="auth-slot"></span>
+        <a href="/swagger-ui.html" target="_blank" rel="noopener">接口文档</a>
+    </div>
+</header>
+
+<main>
+    <section class="hero">
+        <h1>检索增强的答案生成</h1>
+        <p class="sub">先混合检索取候选，再把答案切句、打分、去重，重新组织成带出处的回答 —— 抽取式生成，不调用大模型</p>
+
+        <form class="search-box" id="ask-form" autocomplete="off">
+            <input id="q" name="q" type="text" placeholder="例如：一卡通丢了怎么办 / 想调换寝室该找谁" aria-label="输入问题">
+            <button type="submit" id="ask-btn">生成回答</button>
+        </form>
+
+        <div class="controls">
+            <select class="plain" id="topk" aria-label="候选条数">
+                <option value="3">取 3 条候选</option>
+                <option value="5" selected>取 5 条候选</option>
+                <option value="8">取 8 条候选</option>
+            </select>
+            <select class="plain" id="category" aria-label="类别">
+                <option value="">全部类别</option>
+                <option th:each="c : ${categories}" th:value="${c}" th:text="${c}"></option>
+            </select>
+            <span class="tag">生成方式：抽取式摘要</span>
+        </div>
+
+        <div class="results" id="result">
+            <div class="empty">输入一个问题，系统会把检索到的多条说明组织成一段回答，并标注每句话的出处</div>
+        </div>
+
+        <div class="hot">
+            试试这些：
+            <button type="button" data-q="一卡通丢了怎么办">一卡通丢了怎么办</button>
+            <button type="button" data-q="想调换寝室">想调换寝室</button>
+            <button type="button" data-q="宿舍怎么连wifi">宿舍怎么连wifi</button>
+            <button type="button" data-q="国奖需要什么条件">国奖需要什么条件</button>
+            <button type="button" data-q="成绩算错了想申请查卷">成绩算错了想申请查卷</button>
+            <button type="button" data-q="外星人怎么申请宿舍">外星人怎么申请宿舍</button>
+        </div>
+    </section>
+</main>
+
+<script>
+    const state = {category: '', topK: 5};
+    const $ = (sel) => document.querySelector(sel);
+
+    function esc(text) {
+        const div = document.createElement('div');
+        div.textContent = text == null ? '' : text;
+        return div.innerHTML;
+    }
+
+    function confClass(label) {
+        return label === '高' ? 'high' : (label === '中' ? 'mid' : 'low');
+    }
+
+    function renderTrace(res) {
+        return '<details class="trace' + (res.mode === 'weak' ? '' : ' open') + '">' +
+            '<summary>生成过程与依据</summary>' +
+            '<p class="trace-line"><b>方式</b>：' + esc(res.note) + '</p>' +
+            '<p class="trace-line"><b>分词</b>：' + (res.tokens || []).map(function (t) {
+                return '<span class="tag term">' + esc(t) + '</span>';
+            }).join('') + '</p>' +
+            '<p class="trace-line"><b>同义扩展</b>：' + ((res.expandedTerms && res.expandedTerms.length)
+                ? res.expandedTerms.map(function (t) {
+                    return '<span class="tag syn">' + esc(t) + '</span>';
+                }).join('')
+                : '<span class="tag">无</span>') + '</p>' +
+            '<p class="trace-line"><b>选句公式</b>：得分 = (概念覆盖 × 0.60 + 字重合 × 0.20 + 句内位置 × 0.20) × 排名权重 × 长度惩罚，其中概念覆盖按 IDF 加权</p>' +
+            '</details>';
+    }
+
+    /* 相关度不足：只给最接近的一条，并明确标注「仅供参考」——不能拼成一段像答案的话 */
+    function renderWeak(res) {
+        const sources = (res.sources || []).map(function (s) {
+            return '<div class="src-card">' +
+                '<div class="src-head"><span class="tag cat">' + esc(s.category) + '</span>' +
+                '<span class="mono">#' + esc(s.code) + '</span></div>' +
+                '<div class="src-q">' + esc(s.question) + '</div>' +
+                '<div class="src-score">相关度 ' + s.score.toFixed(3) + '</div>' +
+                '</div>';
+        }).join('');
+        return '<div class="answer-card weak">' +
+            '  <div class="answer-head">' +
+            '    <span class="badge low">' + esc(res.modeLabel) + '</span>' +
+            '    <span class="tag">可信度 ' + esc(res.confidenceLabel) + '</span>' +
+            '    <span class="tag">候选 ' + res.hitCount + ' 条</span>' +
+            '    <span class="tag">' + res.costMs + ' ms</span>' +
+            '  </div>' +
+            '  <div class="answer-body">' +
+            '    <p class="answer-lead weak-lead">' + esc(res.answer).replace(/\n/g, '<br>') + '</p>' +
+            '  </div>' +
+            '  <div class="src-block">' +
+            '    <div class="src-title">最接近的一条</div>' +
+            '    <div class="src-grid">' + sources + '</div>' +
+            '  </div>' +
+            renderTrace(res) +
+            '</div>';
+    }
+
+    function renderAnswer(res) {
+        const box = $('#result');
+
+        if (res.mode === 'weak') {
+            box.innerHTML = renderWeak(res);
+            return;
+        }
+
+        if (res.mode === 'fallback') {
+            box.innerHTML =
+                '<div class="answer-card fallback">' +
+                '  <div class="answer-head">' +
+                '    <span class="badge low">未命中兜底</span>' +
+                '    <span class="tag">' + res.costMs + ' ms</span>' +
+                '    <span class="tag">候选 0 条</span>' +
+                '  </div>' +
+                '  <div class="answer-body"><p class="answer-lead">' + esc(res.answer).replace(/\n/g, '<br>') + '</p></div>' +
+                '  <details class="trace"><summary>生成过程与依据</summary>' +
+                '    <p class="trace-line">' + esc(res.note) + '</p>' +
+                '    <p class="trace-line">分词：' + (res.tokens || []).map(function (t) {
+                    return '<span class="tag term">' + esc(t) + '</span>';
+                }).join('') + '</p>' +
+                '  </details>' +
+                '</div>';
+            return;
+        }
+
+        const bullets = (res.bullets || []).map(function (b, i) {
+            return '<li>' +
+                '<span class="bullet-text">' + esc(b.text) + '</span>' +
+                '<a class="src-chip" href="/?q=' + encodeURIComponent(b.sourceQuestion) + '" title="查看原文">' +
+                '来源 ' + esc(b.sourceCode) + '</a>' +
+                '</li>';
+        }).join('');
+
+        const sources = (res.sources || []).map(function (s) {
+            return '<div class="src-card">' +
+                '<div class="src-head"><span class="tag cat">' + esc(s.category) + '</span>' +
+                '<span class="mono">#' + esc(s.code) + '</span>' +
+                '<span class="src-used">引用 ' + s.usedBullets + ' 句</span></div>' +
+                '<div class="src-q">' + esc(s.question) + '</div>' +
+                '<div class="src-score">相关度 ' + s.score.toFixed(3) + '</div>' +
+                '</div>';
+        }).join('');
+
+        box.innerHTML =
+            '<div class="answer-card">' +
+            '  <div class="answer-head">' +
+            '    <span class="badge ' + confClass(res.confidenceLabel) + '">' + esc(res.modeLabel) + '</span>' +
+            '    <span class="tag">可信度 ' + esc(res.confidenceLabel) + '（' + res.confidence.toFixed(2) + '）</span>' +
+            '    <span class="tag">候选 ' + res.hitCount + ' 条</span>' +
+            '    <span class="tag">' + res.costMs + ' ms</span>' +
+            '  </div>' +
+            '  <div class="answer-body">' +
+            '    <p class="answer-lead">关于「' + esc(res.query) + '」，知识库中的相关说明可以归纳为 ' + res.bullets.length + ' 点：</p>' +
+            '    <ol class="answer-list">' + bullets + '</ol>' +
+            '    <p class="answer-tail">以上要点自动摘取自 ' + res.sources.length +
+            ' 条 FAQ，原文未经改写；括号内为来源编号，可在下方核对完整答案。</p>' +
+            '  </div>' +
+            '  <div class="src-block">' +
+            '    <div class="src-title">引用来源</div>' +
+            '    <div class="src-grid">' + sources + '</div>' +
+            '  </div>' +
+            renderTrace(res) +
+            '</div>';
+    }
+
+    async function doAsk(q) {
+        if (!q || !q.trim()) {
+            $('#result').innerHTML = '<div class="empty">请先输入一个问题</div>';
+            return;
+        }
+        const btn = $('#ask-btn');
+        btn.disabled = true;
+        $('#result').innerHTML = '<div class="loading"><span class="spinner"></span>检索并生成中…</div>';
+        try {
+            const url = '/api/ask?q=' + encodeURIComponent(q) +
+                '&topK=' + state.topK +
+                '&category=' + encodeURIComponent(state.category);
+            const resp = await fetch(url);
+            const data = await resp.json();
+            if (!resp.ok) {
+                throw new Error(data && data.message ? data.message : ('HTTP ' + resp.status));
+            }
+            renderAnswer(data);
+            history.replaceState(null, '', '/ask?q=' + encodeURIComponent(q));
+        } catch (e) {
+            $('#result').innerHTML = '<div class="empty">生成失败：' + esc(e.message) + '<br>请检查输入后重试。</div>';
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    $('#ask-form').addEventListener('submit', function (e) {
+        e.preventDefault();
+        doAsk($('#q').value);
+    });
+
+    $('#topk').addEventListener('change', function (e) {
+        state.topK = parseInt(e.target.value, 10);
+        if ($('#q').value.trim()) {
+            doAsk($('#q').value);
+        }
+    });
+
+    $('#category').addEventListener('change', function (e) {
+        state.category = e.target.value;
+        if ($('#q').value.trim()) {
+            doAsk($('#q').value);
+        }
+    });
+
+    document.querySelectorAll('.hot button').forEach(function (b) {
+        b.addEventListener('click', function () {
+            $('#q').value = b.dataset.q;
+            doAsk(b.dataset.q);
+        });
+    });
+
+    (function initFromUrl() {
+        const params = new URLSearchParams(location.search);
+        const q = params.get('q');
+        if (q) {
+            $('#q').value = q;
+            doAsk(q);
+        }
+    })();
+</script>
+<script src="/js/auth.js"></script>
+</body>
+</html>

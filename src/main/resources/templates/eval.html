@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-CN" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>评测看板 · FAQ 检索问答系统</title>
+    <link rel="stylesheet" th:href="@{/css/app.css}">
+    <script th:src="@{/js/echarts.min.js}"></script>
+</head>
+<body>
+
+<header class="topbar">
+    <div class="brand"><span class="brand-mark">检</span> FAQ 检索问答</div>
+    <nav class="nav">
+        <a href="/">检索</a>
+        <a href="/ask">答案生成</a>
+        <a href="/admin">知识库</a>
+        <a href="/eval" class="active">评测</a>
+    </nav>
+    <div class="topbar-meta">
+        <span th:text="'评测集 ' + ${caseCount} + ' 条'"></span>
+        <span id="auth-slot"></span>
+        <a href="/swagger-ui.html" target="_blank" rel="noopener">接口文档</a>
+    </div>
+</header>
+
+<main>
+    <div class="page-head">
+        <div>
+            <h1>检索效果评测</h1>
+            <p>同一批标注查询、同一条检索链路，只改变切分策略，比较 Recall 与 MRR</p>
+        </div>
+        <button class="btn primary" id="btn-run">重新评测</button>
+    </div>
+
+    <div class="stat-grid">
+        <div class="stat"><b th:text="${caseCount}">0</b><span>标注查询数</span></div>
+        <div class="stat"><b id="s-index">-</b><span>索引文档数</span></div>
+        <div class="stat"><b id="s-best" style="font-size:16px;padding-top:8px">-</b><span>Recall@1 最优策略</span></div>
+        <div class="stat"><b id="s-cost" style="font-size:16px;padding-top:8px">-</b><span>单次查询平均耗时</span></div>
+    </div>
+
+    <div class="panel">
+        <div class="section-title" style="margin-top:0">四路策略的指标对比</div>
+        <div class="chart-wrap"><div id="chart"></div></div>
+        <div class="conclusion" id="conclusion">正在运行评测…</div>
+    </div>
+
+    <div class="section-title">指标明细</div>
+    <div class="panel" style="padding:0;overflow:hidden">
+        <table class="data" id="metric-table">
+            <thead>
+            <tr>
+                <th>策略</th>
+                <th style="width:100px">Recall@1</th>
+                <th style="width:100px">Recall@3</th>
+                <th style="width:90px">MRR</th>
+                <th style="width:120px">平均耗时</th>
+                <th>说明</th>
+            </tr>
+            </thead>
+            <tbody><tr><td colspan="6" class="loading"><span class="spinner"></span>计算中…</td></tr></tbody>
+        </table>
+    </div>
+
+    <div class="section-title">逐条明细 <small>数字表示正确答案的排名，0 表示未进前 3</small></div>
+    <div class="panel" style="padding:0;overflow:hidden">
+        <table class="data" id="case-table">
+            <thead>
+            <tr>
+                <th>用户查询</th>
+                <th style="width:80px">类型</th>
+                <th>标准答案</th>
+                <th style="width:80px">HanLP</th>
+                <th style="width:80px">字二元</th>
+                <th style="width:80px">混合</th>
+                <th style="width:90px">字符串</th>
+            </tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+    </div>
+
+    <div class="section-title">错误分析 <small>排名第一但答错的案例，报告里的"错误分析"章节直接用</small></div>
+    <div id="miss-box"></div>
+</main>
+
+<script>
+    const $ = (sel) => document.querySelector(sel);
+    let chart = null;
+
+    function esc(text) {
+        const div = document.createElement('div');
+        div.textContent = text == null ? '' : text;
+        return div.innerHTML;
+    }
+
+    function pct(v) {
+        return (v * 100).toFixed(1) + '%';
+    }
+
+    function rankPill(rank) {
+        if (rank === 1) {
+            return '<span class="pill hit">1</span>';
+        }
+        if (rank > 1) {
+            return '<span class="pill rank">' + rank + '</span>';
+        }
+        return '<span class="pill miss">0</span>';
+    }
+
+    function drawChart(metrics) {
+        if (!chart) {
+            chart = echarts.init($('#chart'));
+        }
+        const labels = metrics.map(m => m.label);
+        const makeSeries = (name, key, color) => ({
+            name: name,
+            type: 'bar',
+            barMaxWidth: 26,
+            itemStyle: {color: color, borderRadius: [4, 4, 0, 0]},
+            label: {show: true, position: 'top', fontSize: 11, color: '#3d4654', formatter: p => (p.value * 100).toFixed(1)},
+            data: metrics.map(m => m[key])
+        });
+        chart.setOption({
+            tooltip: {
+                trigger: 'axis',
+                valueFormatter: v => (v * 100).toFixed(1) + '%'
+            },
+            legend: {data: ['Recall@1', 'Recall@3', 'MRR'], top: 0, textStyle: {color: '#3d4654', fontSize: 12}},
+            grid: {left: 44, right: 16, top: 44, bottom: 26},
+            xAxis: {
+                type: 'category',
+                data: labels,
+                axisTick: {show: false},
+                axisLine: {lineStyle: {color: '#e4e8ef'}},
+                axisLabel: {color: '#3d4654', fontSize: 12}
+            },
+            yAxis: {
+                type: 'value',
+                max: 1,
+                splitLine: {lineStyle: {color: '#f0f2f7'}},
+                axisLabel: {color: '#7a8494', formatter: v => (v * 100) + '%'}
+            },
+            series: [
+                makeSeries('Recall@1', 'recallAt1', '#4f46e5'),
+                makeSeries('Recall@3', 'recallAt3', '#0f766e'),
+                makeSeries('MRR', 'mrr', '#b45309')
+            ]
+        }, true);
+    }
+
+    function renderMetrics(report) {
+        const tbody = $('#metric-table tbody');
+        tbody.innerHTML = report.metrics.map(m =>
+            '<tr>' +
+            '<td><b>' + esc(m.label) + '</b><br><span class="mono">' + esc(m.strategy) + '</span></td>' +
+            '<td>' + pct(m.recallAt1) + '</td>' +
+            '<td>' + pct(m.recallAt3) + '</td>' +
+            '<td>' + m.mrr.toFixed(3) + '</td>' +
+            '<td>' + m.avgCostMs.toFixed(2) + ' ms</td>' +
+            '<td style="color:#7a8494;font-size:12.5px">' + esc(m.description) + '</td>' +
+            '</tr>').join('');
+
+        const best = [...report.metrics].sort((a, b) => b.recallAt1 - a.recallAt1)[0];
+        $('#s-index').textContent = report.indexSize;
+        $('#s-best').textContent = best.label;
+        $('#s-cost').textContent = best.avgCostMs.toFixed(2) + ' ms';
+
+        const hanlp = report.metrics.find(m => m.strategy === 'hanlp');
+        const bigram = report.metrics.find(m => m.strategy === 'bigram');
+        const hybrid = report.metrics.find(m => m.strategy === 'hybrid');
+        const sub = report.metrics.find(m => m.strategy === 'substring');
+        if (hanlp && sub && bigram && hybrid) {
+            const gain1 = (hanlp.recallAt1 - sub.recallAt1) * 100;
+            const gain3 = (hybrid.recallAt3 - sub.recallAt3) * 100;
+            const gainB = (hybrid.recallAt1 - bigram.recallAt1) * 100;
+            $('#conclusion').innerHTML =
+                '在 ' + report.caseCount + ' 条标注查询、' + report.indexSize + ' 条 FAQ 上：' +
+                '<b>HanLP 分词 + BM25</b> 的 Recall@1 为 <b>' + pct(hanlp.recallAt1) + '</b>、' +
+                'MRR 为 <b>' + hanlp.mrr.toFixed(3) + '</b>，相比直接包含匹配 Recall@1 ' +
+                (gain1 >= 0 ? '提升' : '下降') + ' <b>' + Math.abs(gain1).toFixed(1) + '</b> 个百分点；' +
+                '<b>混合召回</b> 的 Recall@1、Recall@3 分别为 <b>' + pct(hybrid.recallAt1) + '</b> / <b>' +
+                pct(hybrid.recallAt3) + '</b>，Recall@3 相对字符串基线 ' + (gain3 >= 0 ? '提升' : '下降') +
+                ' <b>' + Math.abs(gain3).toFixed(1) + '</b> 个百分点，Recall@1 相对纯字二元 ' +
+                (gainB >= 0 ? '提升' : '下降') + ' <b>' + Math.abs(gainB).toFixed(1) + '</b> 个百分点。' +
+                '<br>注：HanLP 与混合策略启用了同义词扩展和邻近度加权，字二元与字符串策略不做任何语义扩展。';
+        }
+    }
+
+    function renderCases(report) {
+        $('#case-table tbody').innerHTML = report.cases.map(c =>
+            '<tr>' +
+            '<td>' + esc(c.query) + '</td>' +
+            '<td><span class="pill">' + esc(c.type || '-') + '</span></td>' +
+            '<td style="color:#3d4654">' + esc(c.expectedQuestion) + '</td>' +
+            '<td>' + rankPill(c.ranks.hanlp) + '</td>' +
+            '<td>' + rankPill(c.ranks.bigram) + '</td>' +
+            '<td>' + rankPill(c.ranks.hybrid) + '</td>' +
+            '<td>' + rankPill(c.ranks.substring) + '</td>' +
+            '</tr>').join('');
+    }
+
+    function renderMisses(report) {
+        $('#miss-box').innerHTML = report.metrics.map(m => {
+            if (!m.misses || !m.misses.length) {
+                return '<div class="panel" style="margin-bottom:12px"><b>' + esc(m.label) +
+                    '</b>：没有进入前 3 的错误案例</div>';
+            }
+            const list = m.misses.map(x =>
+                '<tr>' +
+                '<td>' + esc(x.query) + '</td>' +
+                '<td><span class="pill">' + esc(x.type || '-') + '</span></td>' +
+                '<td style="color:#0f766e">' + esc(x.expectedQuestion) + '</td>' +
+                '<td style="color:#c0392b">' + esc(x.gotQuestion) + '</td>' +
+                '<td class="mono">' + x.gotScore.toFixed(3) + '</td>' +
+                '</tr>').join('');
+            return '<div class="panel" style="padding:0;overflow:hidden;margin-bottom:12px">' +
+                '<div style="padding:12px 16px;border-bottom:1px solid #e4e8ef;font-weight:600;font-size:13.5px">' +
+                esc(m.label) + ' · 未进前 3 的 ' + m.misses.length + ' 例</div>' +
+                '<table class="data"><thead><tr><th>查询</th><th style="width:80px">类型</th>' +
+                '<th>应命中</th><th>实际 Top1</th><th style="width:80px">分数</th></tr></thead>' +
+                '<tbody>' + list + '</tbody></table></div>';
+        }).join('');
+    }
+
+    async function run() {
+        const btn = $('#btn-run');
+        btn.disabled = true;
+        $('#conclusion').textContent = '正在运行评测…';
+        try {
+            const resp = await fetch('/api/eval/run?topK=3');
+            if (!resp.ok) {
+                throw new Error('HTTP ' + resp.status);
+            }
+            const report = await resp.json();
+            drawChart(report.metrics);
+            renderMetrics(report);
+            renderCases(report);
+            renderMisses(report);
+        } catch (e) {
+            $('#conclusion').textContent = '评测失败：' + e.message;
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    $('#btn-run').addEventListener('click', run);
+    window.addEventListener('resize', () => chart && chart.resize());
+    run();
+</script>
+<script src="/js/auth.js"></script>
+</body>
+</html>
